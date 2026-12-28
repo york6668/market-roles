@@ -2,7 +2,7 @@
 
 实现 Owner：采集端 `btc_evidence.py`；读取端消费同一版本及固定样本。与策略 revision 3 决策 Schema 分离。
 
-V1 历史继续兼容。`BTC_COLLECTOR_EVIDENCE_V2` 使用 `market-v2:` 哈希，`base_evidence` 保留完整 V1 证据，
+当前判断只消费具有明确产品身份且通过本版核验的最新原件。`BTC_COLLECTOR_EVIDENCE_V2` 使用 `market-v2:` 哈希，`base_evidence` 保留完整 V1 证据，
 并通过 `measurements` 追加日／周现货和合约主动成交、OI、普通 Funding、美元锚定稳定币供应量、Hyperliquid 及 Bybit 场内爆仓估算。
 各域与父报告时间、正文和 BTC 身份绑定，读取时重验并投影到 `datasets`。Bybit 使用破产价名义金额估算，覆盖区间及缺口随窗口保存；
 不完整窗口内零记录不代表零事件。所有长周期测量维持 `analysis_eligible=false` 和独立核验数 0，不承接采集机器人的市场判断。
@@ -49,6 +49,6 @@ ETF 采集记录的 `flow_1d_source=current|history` 指明日流量实际取值
 
 校验状态为 rejected、pending_text、valid_auxiliary 或 degraded_auxiliary；未知 Schema/哈希不符/根结构错误 rejected，窗口或来源不完整按数据域降级，不阻断其他消息。所有状态均不表示市场事实 VERIFIED。读取端调用 `auxiliary_observation(bundle, report_text)`，必须传关联消息的当前正文；函数内部重新验证正文及附件哈希，旧 validation 字典不能替代当前正文，正文编辑或附件变更后不得复用旧投影。附件尚未匹配正文时只调用 validate_bundle 等待关联。
 
-实际策略导出使用 `EvidenceReader.observations(latest_only=True)`，返回最新关联文字报告当前附件版本的至多一份快照。按同频道正文 message_id、附件 message_id 降序定位最新，再校验附件；附件晚到不改变报告顺序。最新附件待下载、无效、未知版本或正文编辑不匹配时返回空数组，不用历史有效报告回填当前数据。无参 `observations()` 保留历史诊断兼容，不能作为当前覆盖快照。快照按实际 CLI 的 UTF-8 JSON 格式及结尾换行限制为 4 MiB，超过上限明确失败，不截断测量；`max_output_bytes` 可显式收紧或配置诊断输出上限。
+实际策略导出使用 `EvidenceReader.observations(asset="all")`。对 BTC、QQQ、VOO 分别先选最新正文，再选与之关联的最新附件当前修订。附件必须明确声明一致的 asset_id。新正文缺件、校验失败或每标的含 transport 的 UTF-8 JSON 超过 4 MiB 时，该标的给明确缺口，其他标的独立输出。单标的无有效附件时返回空数组，超限报错。禁止旧样本顶替，已过期附件不再下载、回放或导出。传输和行情的所有时钟分别核对。
 
 策略投影仅深拷贝已知数据域的白名单测量字段、数值/时间类型及固定来源元数据，未知 dataset、自由文本、嵌套策略对象、`*_rule`/decision/regime/status 不进入投影。宏观投影保留原始日期与数值序列；复合策略结论留在原附件供审计。来源日期规范化成日期列表；源身份不匹配的元数据不投影。独立来源数固定为0，不带因果命题、策略决定或资产事实；由策略既有独立核验后另行形成自身证据。F&G 不可用或过期记录仍保留原数据及缺失质量收据，保持降级。

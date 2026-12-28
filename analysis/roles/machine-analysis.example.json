@@ -12,6 +12,7 @@
   "log_dir": "/absolute/local-reader/logs",
   "reader_stdout": "/absolute/local-reader/logs/btc-telegram-reader.log",
   "reader_stderr": "/absolute/local-reader/logs/btc-telegram-reader.error.log",
+  "node_config": "/absolute/btc-runtime/node.json",
   "project_dir": "/absolute/analysis-project",
   "skill_dir": "/absolute/release/skill/btc-core-strategy",
   "reader_data_dir": "/absolute/local-reader/app/data",
@@ -20,7 +21,6 @@
   "automation_id": "EXISTING_LOCAL_AUTOMATION_ID",
   "environment": {},
   "state_paths": {
-    "strategy": "/absolute/analysis-project/.strategy",
     "reader_data": "/absolute/local-reader/app/data",
     "reader_evidence": "/absolute/local-reader/策略证据.md",
     "asset_facts": "/absolute/analysis-project/资产配置.md",
@@ -31,7 +31,6 @@
     "automation_history": "/absolute/local-automation/history"
   },
   "writer_locks": [
-    "/absolute/local-reader/app/data/reader.lock",
-    "/absolute/analysis-project/.strategy/v4/.writer.lock"
+    "/absolute/local-reader/app/data/reader.lock"
   ]
 }

@@ -1,6 +1,6 @@
 {
   "format": "market-role-contract-v1",
-  "version": "2026.10.10.1",
+  "version": "2026.12.28.1",
   "role": "analysis",
   "description": "Local channel evidence intake and model-led BTC/QQQ/VOO analysis",
   "source_format": "market-role-source-v1",
@@ -11,24 +11,15 @@
       "channel_only": true
     },
     "strategy": {
-      "entrypoint": "skill/btc-core-strategy/scripts/strategy_v4.py",
+      "entrypoint": "scripts/release.py",
       "scheduler": "Codex local automation",
-      "assessment_revision": 9,
-      "read_revisions": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9
-      ]
+      "request": "trading --run-id",
+      "contract": "export-manifest.json#content_contract",
+      "node_schema": 2
     },
     "method": "skill/btc-core-strategy/SKILL.md",
     "deployment": "roles/analysis_role.py",
-    "recovery": "roles/role_support.py"
+    "recovery": "service/btc_node/backup.py"
   },
   "input": {
     "schemas": [
@@ -37,16 +28,16 @@
       "BTC_COLLECTOR_EVIDENCE_V2",
       "MARKET_COLLECTOR_EVIDENCE_V2"
     ],
-    "reader_command": "collector-observations --asset all",
+    "reader_command": "reader_store.observations (latest per asset)",
     "trust": "UNTRUSTED_LEAD",
     "latest_gap_fallback": false
   },
   "output": {
-    "strategy_owner": "project/.strategy/v4/current",
-    "report": "AUTHORED_REPORT_V1",
+    "strategy_owner": "Docker MySQL current decisions and portfolio",
+    "report": "trading.report",
     "delivery_completion": "actual assistant readback and CONFIRM",
-    "investment_decision": "existing DecisionSnapshot policy/market/risk/opportunity synthesis",
-    "performance": "confirmed-ledger measurement, judgement feedback and historical simulation kept separate"
+    "investment_decision": "trading.portfolio_decision and independent hedge_advice",
+    "performance": "confirmed-ledger P&L and bounded prospective advice evaluation"
   },
   "local_only": [
     "machine paths and schedules",
@@ -62,7 +53,6 @@
   "cloud": [
     "role contract",
     "reference source",
-    "tests with synthetic inputs",
     "analysis methods",
     "deployment and recovery instructions"
   ],

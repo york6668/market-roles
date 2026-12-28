@@ -1,13 +1,12 @@
 """Portable Telegram evidence intake; deployment adapter must retain its allowlist.
 
 This module does not poll Telegram or write strategy/asset files. Downloads are
-injected by the existing reader. Invalid attachments remain audit records and
+injected by the existing reader. Current invalid attachments expose a gap and
 cannot prevent independent messages from being ingested.
 """
 import hashlib
 import json
 import os
-import re
 import shutil
 import sqlite3
 import stat
@@ -275,7 +274,7 @@ class EvidenceReader:
         validation = validate_bundle(bundle, parent["text"] if parent else None)
         from market_reader import report_asset
         parent_asset = report_asset(parent["text"] if parent else None)
-        if parent_asset and bundle.get("asset_id", "BTC") != parent_asset:
+        if not parent_asset or bundle.get("asset_id") != parent_asset:
             validation = {"status": "rejected", "reasons": ["parent_asset_mismatch"],
                           "independent_verified_sources": 0}
         if attachment["parent_id"] is None:
@@ -288,8 +287,8 @@ class EvidenceReader:
             rows = db.execute("SELECT * FROM collector_attachments WHERE "
                               "chat_id=? AND message_id=? AND revision=?", key).fetchall()
         else:
-            rows = db.execute("SELECT * FROM collector_attachments WHERE chat_id=? AND parent_id=?",
-                              (self.allowed_chat_id, parent_id)).fetchall()
+            row = self._current_attachment(parent_id)
+            rows = [row] if row else []
         for row in rows:
             validation = self._validation(db, row)
             if validation is not None:
@@ -303,48 +302,21 @@ class EvidenceReader:
     def process_pending(self, download, limit=20):
         """Only Telegram file_id crosses this callback; no evidence URLs are fetched."""
         with self.lock:
-            from market_reader import report_asset
-            # A burst of historical/repeated reports must not postpone the
-            # current three assets until the next hourly sync. Keep the same
-            # bounded download budget and retain all historical pending work.
-            rows = self.db.execute(
-                "SELECT a.*,p.text AS parent_text FROM collector_attachments a JOIN collector_messages m "
-                "ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision "
-                "LEFT JOIN collector_messages p ON p.chat_id=a.chat_id AND p.message_id=a.parent_id "
-                "WHERE a.chat_id=? AND a.download_status='pending' AND a.download_retry_at<=? "
-                "ORDER BY a.received_at,a.message_id", (self.allowed_chat_id, self.clock())).fetchall()
-            latest = {}
-            for text_row in self.db.execute(
-                    "SELECT message_id,text FROM collector_messages WHERE chat_id=? AND text IS NOT NULL "
-                    "ORDER BY message_id DESC", (self.allowed_chat_id,)):
-                symbol = report_asset(text_row['text'])
-                if symbol and symbol not in latest:
-                    latest[symbol] = text_row['message_id']
-            priority = {}
-            for row in rows:
-                symbol = report_asset(row['parent_text'])
-                if symbol and row['parent_id'] == latest.get(symbol):
-                    if symbol not in priority or row['message_id'] > priority[symbol]['message_id']:
-                        priority[symbol] = row
-            first = list(priority.values())
-            first_ids = {(r['message_id'], r['revision']) for r in first}
-            rows = (first + [r for r in rows if (r['message_id'], r['revision']) not in first_ids])[:max(1, int(limit))]
+            # Select the current document first. Filtering for pending work
+            # first would bring an older file back after the new one arrived.
+            rows = []
+            for parent in self._current_parents(("BTC", "QQQ", "VOO")).values():
+                row = self._current_attachment(parent["message_id"])
+                if row and row["download_status"] == "pending" and row["download_retry_at"] <= self.clock():
+                    rows.append(row)
+            rows = sorted(rows, key=lambda row: row["message_id"], reverse=True)[:max(0, int(limit))]
         outcomes = []
         for row in rows:
             key = (row["chat_id"], row["message_id"], row["revision"])
             # Network work is outside transaction/lock; queued documents survive restarts.
             try:
-                known = None
-                if isinstance(row["file_unique_id"], str) and row["file_unique_id"]:
-                    with self.lock:
-                        known = self.db.execute(
-                            "SELECT b.raw FROM collector_attachments a JOIN collector_blobs b "
-                            "ON a.raw_digest=b.digest WHERE a.file_unique_id=? LIMIT 1",
-                            (row["file_unique_id"],)).fetchone()
                 declared = row["declared_bytes"]
-                if known is not None and declared is not None and len(known["raw"]) != declared:
-                    known = None
-                raw = known["raw"] if known is not None else download(row["file_id"])
+                raw = download(row["file_id"])
                 if not isinstance(raw, bytes):
                     raise TypeError("document_not_bytes")
                 if declared is not None and len(raw) != declared:
@@ -382,15 +354,35 @@ class EvidenceReader:
                                  **json.loads(updated["validation"])})
         return outcomes
 
-    def observations(self, *, latest_only=False, max_output_bytes=None, asset="BTC", asset_id=None):
-        """Export history, or the current attachment of the latest linked report.
+    def _current_attachment(self, parent_id):
+        return self.db.execute(
+            "SELECT a.* FROM collector_attachments a JOIN collector_messages m "
+            "ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision "
+            "WHERE a.chat_id=? AND a.parent_id=? ORDER BY a.message_id DESC LIMIT 1",
+            (self.allowed_chat_id, parent_id)).fetchone()
 
-        Snapshot selection precedes validation and blob lookup: pending or invalid
-        evidence must not expose an older report as the current observation.
-        The optional byte bound uses the reader CLI's JSON format, including its
-        trailing newline, and fails without truncating datasets or changing state.
-        """
+    def _current_parents(self, wanted):
         from market_reader import report_asset
+        selected, before = {}, None
+        while len(selected) < len(wanted):
+            rows = self.db.execute(
+                "SELECT message_id,text FROM collector_messages WHERE chat_id=? AND text IS NOT NULL "
+                + ("AND message_id<? " if before is not None else "")
+                + "ORDER BY message_id DESC LIMIT 128",
+                (self.allowed_chat_id, before) if before is not None else (self.allowed_chat_id,)).fetchall()
+            for row in rows:
+                symbol = report_asset(row["text"])
+                if symbol in wanted:
+                    selected.setdefault(symbol, row)
+            if len(rows) < 128:
+                break
+            before = rows[-1]["message_id"]
+        return selected
+
+    def observations(self, *, latest_only=True, max_output_bytes=None, asset="BTC", asset_id=None):
+        """Read only the latest declared report per asset, before validating any attachment."""
+        if latest_only is not True:
+            raise ValueError("superseded observations are unavailable")
         if asset_id is not None:
             if asset != "BTC" and asset != asset_id:
                 raise ValueError("conflicting observation asset")
@@ -398,63 +390,19 @@ class EvidenceReader:
         if asset not in ("BTC", "QQQ", "VOO", "all"):
             raise ValueError("unsupported observation asset")
         wanted = ("BTC", "QQQ", "VOO") if asset == "all" else (asset,)
-        if max_output_bytes is None and latest_only:
-            max_output_bytes = 4 * 1024 * 1024
         if max_output_bytes is not None and (
                 type(max_output_bytes) is not int or max_output_bytes <= 0):
             raise ValueError("max_output_bytes must be a positive integer")
         with self.lock:
-            # Select metadata first. Reading every historical blob would scale
-            # with channel history instead of the three current assets.
-            rows = self.db.execute(
-                "SELECT a.*,p.text AS parent_text FROM collector_attachments a "
-                "JOIN collector_messages m ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision "
-                "LEFT JOIN collector_messages p ON p.chat_id=a.chat_id AND p.message_id=a.parent_id "
-                "WHERE a.chat_id=? AND a.parent_id IS NOT NULL ORDER BY a.parent_id DESC,a.message_id DESC",
-                (self.allowed_chat_id,)).fetchall()
             selected = {}
-            if latest_only:
-                # A newly posted text without its attachment also supersedes an
-                # older usable report. Generic old BTC test/legacy texts remain supported.
-                texts = self.db.execute(
-                    "SELECT message_id,text FROM collector_messages WHERE chat_id=? AND text IS NOT NULL "
-                    "ORDER BY message_id DESC", (self.allowed_chat_id,)).fetchall()
-                for row in texts:
-                    symbol = report_asset(row["text"])
-                    if symbol in wanted and symbol not in selected:
-                        selected[symbol] = {"parent_id": row["message_id"], "message_id": -1,
-                                            "parent_text": row["text"], "raw_digest": None}
-                for row in rows:
-                    symbol = report_asset(row["parent_text"]) or ("BTC" if row["parent_text"] is not None else None)
-                    if row["parent_text"] is None and row["raw_digest"]:
-                        blob = self.db.execute("SELECT raw FROM collector_blobs WHERE digest=?", (row["raw_digest"],)).fetchone()
-                        if blob:
-                            try:
-                                symbol = decode_bundle(blob["raw"]).get("asset_id", "BTC")
-                            except (ValueError, TypeError):
-                                pass
-                    if symbol is None:
-                        revision = self.db.execute(
-                            "SELECT content FROM collector_revisions WHERE chat_id=? AND message_id=? AND revision=?",
-                            (row['chat_id'], row['message_id'], row['revision'])).fetchone()
-                        if revision:
-                            name = (json.loads(revision['content']).get('document') or {}).get('file_name', '')
-                            hint = re.match(r'^(BTC|QQQ|VOO)(?:[_. -]|$)', name, re.I) if isinstance(name, str) else None
-                            symbol = hint.group(1).upper() if hint else None
-                        # An unclassified pending document cannot supersede BTC
-                        # merely because BTC was the historical default asset.
-                    if symbol not in wanted:
-                        continue
-                    old = selected.get(symbol)
-                    if old is None or (row["parent_id"], row["message_id"]) > (old["parent_id"], old["message_id"]):
-                        selected[symbol] = dict(row)
-                rows = [(symbol, selected.get(symbol)) for symbol in wanted]
-            else:
-                rows = [(report_asset(row["parent_text"]) or "BTC", dict(row)) for row in reversed(rows)]
-            result, seen = [], set()
+            for symbol, parent in self._current_parents(wanted).items():
+                row = self._current_attachment(parent["message_id"])
+                selected[symbol] = dict(row) if row else {
+                    "parent_id": parent["message_id"], "message_id": -1, "raw_digest": None}
+                selected[symbol]["parent_text"] = parent["text"]
+            rows = [(symbol, selected.get(symbol)) for symbol in wanted]
+            result = []
             for symbol, row in rows:
-                if symbol not in wanted:
-                    continue
                 blob = self.db.execute("SELECT raw FROM collector_blobs WHERE digest=?", (row["raw_digest"],)).fetchone() if row and row["raw_digest"] else None
                 observation, reasons = None, ["missing_report" if row is None else "attachment_unavailable"]
                 if blob:
@@ -464,13 +412,30 @@ class EvidenceReader:
                         reasons = validation["reasons"] or [validation["status"]]
                         # Revalidate retained bytes, not an old stored rejection.
                         observation = auxiliary_observation(bundle, row["parent_text"])
-                        actual_asset = bundle.get("asset_id", "BTC")
+                        actual_asset = bundle.get("asset_id")
                         if actual_asset != symbol:
                             observation, reasons = None, ["text_asset_mismatch"]
                     except (ValueError, TypeError):
                         reasons = ["invalid_attachment"]
+                if observation is not None:
+                    observation["asset_id"] = symbol
+                    observation["transport"] = {
+                        "chat_id": row["chat_id"], "text_message_id": row["parent_id"],
+                        "document_message_id": row["message_id"], "received_at": row["received_at"],
+                        "raw_available_at": row.get("raw_available_at"),
+                        "download_attempts": row.get("download_attempts", 0),
+                    }
+                    observation["requires_independent_verification"] = True
+                    observation["requires_current_source_check"] = True
+                    # Each complete projection has its own bound. A large stock
+                    # record must not make another asset's current data vanish.
+                    size = len((json.dumps([observation], ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+                    if size > 4 * 1024 * 1024:
+                        if asset != "all":
+                            raise ValueError(f"observations_output_size_limit: {size} > 4194304")
+                        observation, reasons = None, ["asset_output_size_limit"]
                 if observation is None:
-                    if latest_only and asset == "all":
+                    if asset == "all":
                         result.append({"role": "auxiliary_observation_gap", "asset_id": symbol,
                                        "reasons": reasons, "text_message_id": row["parent_id"] if row else None,
                                        "transport": {
@@ -483,19 +448,6 @@ class EvidenceReader:
                                        },
                                        "independent_verified_sources": 0})
                     continue
-                identity = (symbol, bundle["bundle_id"])
-                if identity in seen:
-                    continue
-                seen.add(identity)
-                observation["asset_id"] = symbol
-                observation["transport"] = {
-                    "chat_id": row["chat_id"], "text_message_id": row["parent_id"],
-                    "document_message_id": row["message_id"], "received_at": row["received_at"],
-                    "raw_available_at": row.get("raw_available_at"),
-                    "download_attempts": row.get("download_attempts", 0),
-                }
-                observation["requires_independent_verification"] = True
-                observation["requires_current_source_check"] = True
                 result.append(observation)
         if max_output_bytes is not None:
             size = len((json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))

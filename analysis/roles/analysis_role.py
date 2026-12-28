@@ -17,9 +17,6 @@ def machine_config(path):
         raise ValueError('analysis machine configuration required')
     for key in ('project_dir', 'skill_dir', 'reader_data_dir', 'reader_evidence_path'):
         role_support.local_path(value[key])
-    minute = value.get('reader_minute')
-    if type(minute) is not int or not 0 <= minute <= 59:
-        raise ValueError('reader_minute must be explicitly configured as an integer from 0 to 59')
     return value
 
 
@@ -41,9 +38,14 @@ def configure_paths(value):
 def check(value):
     project, skill, reader = configure_paths(value)
     result = role_support.check(value)
+    root = skill.resolve().parents[1]
+    contract = root / 'export-manifest.json'
     result['checks'].update({
-        'strategy_entrypoint': (skill / 'scripts/strategy_v4.py').is_file(),
-        'revision5_method': (skill / 'references/market-state.md').is_file(),
+        'strategy_entrypoint': (root / 'scripts/release.py').is_file() and (skill / 'scripts/trading_client.py').is_file(),
+        'effective_decisions': (skill / 'references/effective-decisions.md').is_file(),
+        'node_config': bool(value.get('node_config') and role_support.local_path(value['node_config']).is_file()),
+        'live_recovery': contract.is_file() and role_support.read_json(contract).get(
+            'content_contract', {}).get('recovery') == 'BTC_LIVE_RECOVERY_V2',
         'reader_contract': (reader.parent / 'btc_evidence.py').is_file(),
         'fact_files_present': all((project / n).is_file() for n in ('资产配置.md', '操作记录.md', '纠正记录.md')),
     })
@@ -55,6 +57,9 @@ def check(value):
 
 def render_reader(config_path, destination):
     value = machine_config(config_path)
+    minute = value.get('reader_minute')
+    if type(minute) is not int or not 0 <= minute <= 59:
+        raise ValueError('reader_minute must be an integer from 0 to 59 when rendering the reader')
     # The common helper owns candidate rendering. The analysis adapter only
     # preserves this existing reader's calendar schedule and local path binding.
     result = role_support.render_service(config_path, destination)
@@ -78,8 +83,6 @@ def link_project(value):
     links = {
         reader_link: reader_code,
         project / '策略证据.md': Path(value['reader_evidence_path']),
-        project / '策略状态.md': project / '.strategy/v4/current/state.md',
-        project / '当前预期计划.md': project / '.strategy/v4/current/plan.md',
     }
     for link, target in links.items():
         if link == target:
@@ -96,33 +99,32 @@ def link_project(value):
     return {'links': len(links), 'services_started': False}
 
 
+def strategy_entry(value):
+    # Resolve the same authoritative release used by the existing automation.
+    config = role_support.local_path(value['node_config'])
+    node = role_support.read_json(config)
+    if (node.get('schema') != 'BTC_NODE_CONFIG_V1'
+            or role_support.local_path(node['project_dir']).resolve() != role_support.local_path(value['project_dir']).resolve()):
+        raise ValueError('select the node configuration for this project')
+    current = (role_support.local_path(node['release_root']) / 'current').resolve(strict=True)
+    if (current / 'skill/btc-core-strategy').resolve() != role_support.local_path(value['skill_dir']).resolve():
+        raise ValueError('use the skill and native client of the same active release')
+    return [str(role_support.local_path(node['python'])), str(current / 'scripts/release.py'),
+            '--node-config', str(config)]
+
+
 def recovery_inputs(value):
-    """List external local file references only; never return JSON payload bodies."""
-    project = role_support.local_path(value['project_dir'])
-    root = project / '.strategy/v4'
-    state_roots = [role_support.local_path(x).resolve() for x in value.get('state_paths', {}).values()]
-    code_roots = [role_support.local_path(value[k]).resolve() for k in ('code_dir','skill_dir')]
-    found = set()
-    def visit(item):
-        if isinstance(item, dict):
-            for child in item.values(): visit(child)
-        elif isinstance(item, list):
-            for child in item: visit(child)
-        elif isinstance(item, str) and item.startswith('/') and len(item) < 4096 and '\n' not in item:
-            path = Path(item.split('#', 1)[0])
-            if path.suffix not in ('.jsonl','.json','.md','.txt'):
-                return
-            resolved = path.resolve()
-            if any(resolved == base or base in resolved.parents for base in state_roots + code_roots):
-                return
-            found.add(str(path))
-    for name in ('research','outbox','main','deep','runtime','runs'):
-        for path in (root / name).rglob('*.json'):
-            if path.is_file() and path.stat().st_size <= 16 * 1024 * 1024:
-                visit(role_support.read_json(path))
-    references = [{'path': path, 'present': Path(path).is_file()} for path in sorted(found)]
-    return {'external_file_references': references, 'missing': sum(not row['present'] for row in references),
-            'contents_exported': False, 'state_config_modified': False}
+    # Status only. Recovery content and the writer lock remain on the database node.
+    result = subprocess.run([*strategy_entry(value), 'data'],
+                            input=json.dumps({'method': 'status', 'params': {}}),
+                            text=True, capture_output=True, timeout=30)
+    if result.returncode or not (answer := json.loads(result.stdout)).get('ok'):
+        raise ValueError('cannot verify the original Docker writer and recovery status')
+    status = answer['result']
+    if status['schema'] != 2 or status['writer']['owner'] != 'DOCKER':
+        raise ValueError('the current analysis database is not ready for LIVE_V2 recovery')
+    return {'schema': status['schema'], 'writer': 'DOCKER', 'pending_operations': status['pending_operations'],
+            'recovery': 'BTC_LIVE_RECOVERY_V2', 'contents_exported': False, 'state_config_modified': False}
 
 
 def main(argv=None):
@@ -149,8 +151,9 @@ def main(argv=None):
         project, skill, reader_path = configure_paths(value)
         tail = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
         if args.command == 'strategy':
-            import strategy_v4
-            return strategy_v4.main(['--project', str(project), '--root', str(project / '.strategy/v4'), *tail])
+            if tail != ['status'] and not (len(tail) == 3 and tail[:2] == ['trading', '--run-id']):
+                raise ValueError('use status, or trading --run-id with the active native run')
+            return subprocess.call([*strategy_entry(value), *tail])
         import reader
         return reader.main(tail)
     print(json.dumps(result, ensure_ascii=False))
@@ -160,6 +163,6 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({'error': type(exc).__name__, 'message': str(exc)}), file=sys.stderr)
         sys.exit(1)
