@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import errno
 import json
 import re
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -18,6 +22,31 @@ TELEGRAM_API_ORIGIN = "https://api.telegram.org"
 
 class TelegramReaderError(RuntimeError):
     pass
+
+
+class TelegramTransportError(TelegramReaderError):
+    """A safe classification only. The original URL and token stay out of logs."""
+
+    def __init__(self, method: str, reason: Any) -> None:
+        self.transient = False
+        if isinstance(reason, ssl.SSLError):
+            kind = "TLS"
+        elif isinstance(reason, socket.gaierror):
+            kind = "DNS"
+            self.transient = reason.errno == socket.EAI_AGAIN
+        elif isinstance(reason, (socket.timeout, TimeoutError)):
+            kind = "TIMEOUT"
+            self.transient = True
+        elif isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            kind = "INTERRUPTED"
+            self.transient = True
+        elif isinstance(reason, OSError):
+            kind = errno.errorcode.get(reason.errno, "IO")
+            self.transient = reason.errno == errno.ETIMEDOUT
+        else:
+            kind = "TRANSPORT"
+        self.code = method + "_" + kind
+        super().__init__("Telegram 读取连接失败（" + self.code + "）。")
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -57,6 +86,7 @@ class BotAPI:
         self._base_url = f"{TELEGRAM_API_ORIGIN}/bot{token}/"
         self._file_base_url = f"{TELEGRAM_API_ORIGIN}/file/bot{token}/"
         self._opener = opener or urllib.request.build_opener(_RejectRedirects()).open
+        self.identity_read_retries: list[str] = []
 
     def _request(
         self, method: str, params: dict[str, Any] | None = None
@@ -69,15 +99,23 @@ class BotAPI:
             method="POST",
         )
         timeout = max(30, int((params or {}).get("timeout", 0)) + 10)
-        try:
-            with self._opener(request, timeout=timeout) as response:
-                body = response.read()
-        except urllib.error.HTTPError as exc:
-            raise TelegramReaderError(
-                f"Telegram Bot API 请求失败（HTTP {exc.code}）。"
-            ) from None
-        except urllib.error.URLError:
-            raise TelegramReaderError("无法连接 Telegram Bot API。") from None
+        for attempt in range(2):
+            try:
+                with self._opener(request, timeout=timeout) as response:
+                    body = response.read()
+                break
+            except urllib.error.HTTPError as exc:
+                raise TelegramReaderError(
+                    f"Telegram Bot API 请求失败（HTTP {exc.code}）。"
+                ) from None
+            except OSError as exc:
+                failure = TelegramTransportError(method, getattr(exc, "reason", exc))
+                # Only stateless identity reads. Never repeat an acknowledgement,
+                # a refusal, a TLS failure, or an operation with an uncertain effect.
+                if attempt or method not in ("getChat", "getMe") or not failure.transient:
+                    raise failure from None
+                self.identity_read_retries.append(failure.code)
+                time.sleep(1)
 
         try:
             decoded = json.loads(body)
