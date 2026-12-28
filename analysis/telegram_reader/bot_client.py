@@ -29,8 +29,14 @@ class TelegramTransportError(TelegramReaderError):
 
     def __init__(self, method: str, reason: Any) -> None:
         self.transient = False
-        if isinstance(reason, ssl.SSLError):
-            kind = "TLS"
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            kind = "TLS_CERTIFICATE"
+        elif isinstance(reason, ssl.SSLError):
+            if isinstance(reason, ssl.SSLEOFError) or getattr(reason, "reason", None) == "UNEXPECTED_EOF_WHILE_READING":
+                kind = "TLS_EOF"
+                self.transient = True
+            else:
+                kind = "TLS"
         elif isinstance(reason, socket.gaierror):
             kind = "DNS"
             self.transient = reason.errno == socket.EAI_AGAIN
@@ -109,9 +115,11 @@ class BotAPI:
                     f"Telegram Bot API 请求失败（HTTP {exc.code}）。"
                 ) from None
             except OSError as exc:
-                failure = TelegramTransportError(method, getattr(exc, "reason", exc))
-                # Only stateless identity reads. Never repeat an acknowledgement,
-                # a refusal, a TLS failure, or an operation with an uncertain effect.
+                # An SSLError's own reason is a string, not the original exception.
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                failure = TelegramTransportError(method, reason)
+                # Only stateless reads here. A getUpdates retry also needs the
+                # locked database cursor, available only in the native reader.
                 if attempt or method not in ("getChat", "getMe") or not failure.transient:
                     raise failure from None
                 self.identity_read_retries.append(failure.code)
