@@ -93,6 +93,7 @@ class BotAPI:
         self._file_base_url = f"{TELEGRAM_API_ORIGIN}/file/bot{token}/"
         self._opener = opener or urllib.request.build_opener(_RejectRedirects()).open
         self.identity_read_retries: list[str] = []
+        self.document_read_retries: list[str] = []
 
     def _request(
         self, method: str, params: dict[str, Any] | None = None
@@ -187,8 +188,23 @@ class BotAPI:
 
     def download_document(self, file_id: str) -> bytes:
         """有界下载官方文件字节；内容与 manifest 的校验由共同模块负责。"""
+        # One recovery for this document, shared by getFile and the byte read.
+        # A failed GET reuses the same checked response from getFile. Never
+        # poll again, move the cursor or retry a rejected file.
+        metadata = None
+        for attempt in range(2):
+            try:
+                if metadata is None:
+                    metadata = self.get_file(file_id)
+                return self._download_file(metadata)
+            except TelegramTransportError as failure:
+                if attempt or not failure.transient:
+                    raise
+                self.document_read_retries.append(failure.code)
+                time.sleep(1)
+
+    def _download_file(self, metadata: dict[str, Any]) -> bytes:
         try:
-            metadata = self.get_file(file_id)
             file_path = metadata.get("file_path")
             if (
                 not isinstance(file_path, str)
@@ -249,6 +265,9 @@ class BotAPI:
             raise TelegramReaderError(
                 f"Telegram 文件下载失败（HTTP {exc.code}）。"
             ) from None
+        except OSError as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise TelegramTransportError("downloadFile", reason) from None
         except Exception as exc:
             # 异常原文可能带含凭据的 URL，只输出稳定异常类型。
             raise TelegramReaderError(

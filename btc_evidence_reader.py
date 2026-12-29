@@ -30,6 +30,7 @@ def _download_failure(exc):
     """Keep transport classes/status, never exception text or credential URLs."""
     allowed = {'TimeoutError', 'ConnectionError', 'ConnectionResetError', 'HTTPError',
                'URLError', 'SSLError', 'IncompleteRead', 'TelegramReaderError',
+               'SSLEOFError', 'SSLCertVerificationError', 'gaierror', 'TelegramTransportError',
                'TypeError', 'ValueError', 'OSError'}
     detail = {'classes': []}
     seen = set()
@@ -38,6 +39,13 @@ def _download_failure(exc):
         name = type(exc).__name__
         detail['classes'].append(name if name in allowed else 'OTHER')
         code = getattr(exc, 'code', None)
+        if name == 'TelegramTransportError' and type(code) is str:
+            method, _, kind = code.partition('_')
+            if method in ('getFile', 'downloadFile'):
+                detail['stage'] = method
+                if kind in ('TLS_CERTIFICATE', 'TLS_EOF', 'TLS', 'DNS', 'TIMEOUT',
+                            'INTERRUPTED', 'ETIMEDOUT', 'TRANSPORT', 'IO'):
+                    detail['transport'] = kind
         if name == 'HTTPError' and type(code) is int and 100 <= code <= 599:
             detail['http_status'] = code
         reason = getattr(exc, 'reason', None)
@@ -299,13 +307,37 @@ class EvidenceReader:
                            "chat_id=? AND message_id=? AND revision=?",
                            (_json(validation), row["chat_id"], row["message_id"], row["revision"]))
 
+    def _received_bytes(self, row):
+        # A separate reply has its own audit trail. Only reuse identical
+        # Telegram files for the very same report, then validate anew.
+        if not (row["file_id"] and row["file_unique_id"] and row["declared_bytes"] is not None):
+            return None
+        with self.lock:
+            prior = self.db.execute(
+                "SELECT file_id,file_unique_id,raw_digest FROM collector_attachments "
+                "WHERE chat_id=? AND parent_id=? AND declared_bytes=? AND file_id=? AND file_unique_id=? "
+                "AND download_status='received' AND raw_digest IS NOT NULL",
+                (row["chat_id"], row["parent_id"], row["declared_bytes"], row["file_id"], row["file_unique_id"]))
+            # MySQL text collations can ignore case and trailing whitespace.
+            digests = {r["raw_digest"] for r in prior
+                       if r["file_id"] == row["file_id"] and r["file_unique_id"] == row["file_unique_id"]}
+            if len(digests) != 1:
+                return None
+            digest = digests.pop()
+            old = self.db.execute("SELECT raw FROM collector_blobs WHERE digest=?", (digest,)).fetchone()
+            if old and hashlib.sha256(old["raw"]).hexdigest() == digest:
+                return old["raw"]
+        return None
+
     def process_pending(self, download, limit=20):
         """Only Telegram file_id crosses this callback; no evidence URLs are fetched."""
         with self.lock:
             # Select the current document first. Filtering for pending work
             # first would bring an older file back after the new one arrived.
             rows = []
-            for parent in self._current_parents(("BTC", "QQQ", "VOO")).values():
+            for parent in self.report_heads(("BTC", "QQQ", "VOO")).values():
+                if parent["withdrawn"]:
+                    continue
                 row = self._current_attachment(parent["message_id"])
                 if row and row["download_status"] == "pending" and row["download_retry_at"] <= self.clock():
                     rows.append(row)
@@ -316,7 +348,9 @@ class EvidenceReader:
             # Network work is outside transaction/lock; queued documents survive restarts.
             try:
                 declared = row["declared_bytes"]
-                raw = download(row["file_id"])
+                raw = self._received_bytes(row)
+                if raw is None:
+                    raw = download(row["file_id"])
                 if not isinstance(raw, bytes):
                     raise TypeError("document_not_bytes")
                 if declared is not None and len(raw) != declared:
@@ -355,25 +389,39 @@ class EvidenceReader:
         return outcomes
 
     def _current_attachment(self, parent_id):
+        # Select the newest document identity *before* checking its revision.
+        # Editing the latest file away must not uncover the previous reply.
         return self.db.execute(
             "SELECT a.* FROM collector_attachments a JOIN collector_messages m "
             "ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision "
-            "WHERE a.chat_id=? AND a.parent_id=? ORDER BY a.message_id DESC LIMIT 1",
-            (self.allowed_chat_id, parent_id)).fetchone()
+            "WHERE a.chat_id=? AND a.parent_id=? AND a.message_id=("
+            "SELECT MAX(message_id) FROM collector_attachments WHERE chat_id=? AND parent_id=?)",
+            (self.allowed_chat_id, parent_id, self.allowed_chat_id, parent_id)).fetchone()
 
-    def _current_parents(self, wanted):
-        from market_reader import report_asset
+    def report_heads(self, wanted, classify=None):
+        """Prior revisions can retire a report, never supply its current text."""
+        if classify is None:
+            from market_reader import report_asset
+            classify = report_asset
         selected, before = {}, None
         while len(selected) < len(wanted):
+            # Page by message, not revision, so all edits of the last message
+            # stay in the same page. Only edited identities need old content.
             rows = self.db.execute(
-                "SELECT message_id,text FROM collector_messages WHERE chat_id=? AND text IS NOT NULL "
+                "SELECT m.message_id,m.text,m.version_time,r.content AS prior FROM ("
+                "SELECT chat_id,message_id,revision,text,version_time FROM collector_messages WHERE chat_id=? "
                 + ("AND message_id<? " if before is not None else "")
-                + "ORDER BY message_id DESC LIMIT 128",
+                + "ORDER BY message_id DESC LIMIT 128) m LEFT JOIN collector_revisions r "
+                "ON r.chat_id=m.chat_id AND r.message_id=m.message_id AND r.revision<>m.revision "
+                "ORDER BY m.message_id DESC",
                 (self.allowed_chat_id, before) if before is not None else (self.allowed_chat_id,)).fetchall()
             for row in rows:
-                symbol = report_asset(row["text"])
-                if symbol in wanted:
-                    selected.setdefault(symbol, row)
+                symbol = classify(row["text"])
+                prior = json.loads(row["prior"]).get("text") if row["prior"] is not None else None
+                for key in (symbol, classify(prior) if isinstance(prior, str) else None):
+                    if key in wanted and key not in selected:
+                        selected[key] = {"message_id": row["message_id"], "version_time": row["version_time"],
+                                         "text": row["text"] if key == symbol else None, "withdrawn": key != symbol}
             if len(rows) < 128:
                 break
             before = rows[-1]["message_id"]
@@ -395,7 +443,11 @@ class EvidenceReader:
             raise ValueError("max_output_bytes must be a positive integer")
         with self.lock:
             selected = {}
-            for symbol, parent in self._current_parents(wanted).items():
+            for symbol, parent in self.report_heads(wanted).items():
+                if parent["withdrawn"]:
+                    selected[symbol] = {"parent_id": parent["message_id"], "message_id": -1,
+                                        "raw_digest": None, "download_status": "report_withdrawn"}
+                    continue
                 row = self._current_attachment(parent["message_id"])
                 selected[symbol] = dict(row) if row else {
                     "parent_id": parent["message_id"], "message_id": -1, "raw_digest": None}
@@ -405,6 +457,8 @@ class EvidenceReader:
             for symbol, row in rows:
                 blob = self.db.execute("SELECT raw FROM collector_blobs WHERE digest=?", (row["raw_digest"],)).fetchone() if row and row["raw_digest"] else None
                 observation, reasons = None, ["missing_report" if row is None else "attachment_unavailable"]
+                if row and row.get("download_status") == "report_withdrawn":
+                    reasons = ["report_withdrawn"]
                 if blob:
                     try:
                         bundle = decode_bundle(blob["raw"])

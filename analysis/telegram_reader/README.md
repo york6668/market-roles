@@ -91,8 +91,8 @@ cd /absolute/reader-source
 
 共享协议见 `docs/BTC_COLLECTOR_EVIDENCE_V1.md` 和 `docs/MARKET_COLLECTOR_EVIDENCE_V1.md`。原始同频道更新先持久化至
 消息库同目录的 `collector_evidence.sqlite3`，之后提交原正文、审计及同步游标。
-无 caption 的 JSON 附件也会入队。下载失败保留队列；后续空更新同步仍会处理到期重试。
-文字编辑、乱序、重复和未知版本由共同模块校验，不会替代原文字解析流程。
+无 caption 的 JSON 附件也会入队。每份文档的元数据与字节读取合计只允许一次临时传输恢复。超时、连接中断、临时解析失败或 TLS 提前断开时隔一秒重读同一请求。读取字节时复用已核对的文件元数据。HTTP 拒绝、证书问题、重定向、内容校验失败和未知错误不触发本次重试。仍失败则保留缺口和原重试时间，后续同步只处理仍属于当前正文的到期文件。
+同一频道与正文下的新回复独立留痕。仅在 [Telegram 文档](https://core.telegram.org/bots/api#document)的 file_id、file_unique_id、声明长度均与已收文件一致且本机原文摘要核对成功时复用字节。每条新回复均按当前正文重新校验，另记可读时间。最新正文撤销所属标的，或最新文档被编辑为无效时，保留对应缺口。不得回选更早的正文或回复。没有正文身份的文档先等待其所属正文，不能推断具体标的。
 
 同时兼容 `BTC_COLLECTOR_EVIDENCE_V2` 和 `MARKET_COLLECTOR_EVIDENCE_V2`。BTC V2 从
 `base_evidence` 保留旧数据域；股票 V2 保留股票小时线、报价、衍生品 OI、普通 Funding、
